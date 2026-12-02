@@ -132,6 +132,20 @@ See [multi-agent.yaml](../../examples/multi-agent.yaml) for a minimal three-tier
 
 `Check` does not submit automatically. Successful `SubmitTaskResult` means submitted and awaiting execution teardown and acceptance, not stage completion. Once all writers stop, the framework rechecks artifacts and applies any root-stage gates; pure groups do not add a parent Checker. See [Multi-Agent Development Architecture](../03_develop/12_multi_agent_architecture.md) for state transitions and ownership.
 
+A Sub may include a `handoff` object in `SubmitTaskResult` with `key_points`, `evidence_refs`, `open_items`, and `next_step`. Once the delegated scope is accepted, Super sees these notes in `accepted_task_handoffs` and can select relevant `source_task_id` values in the next task's `handoff_from`. The runtime adds the selected notes to that Sub's initial task message and `CurrentTips.accepted_task_handoffs`. Super explains their intended use in `instruction` and declares files to read in `inputs`. The preceding Sub authors the notes. Verify them against Checker results and artifacts.
+
+```json
+{
+  "summary": "Completed the current function check and passed the Checker.",
+  "handoff": {
+    "key_points": ["At the default WIDTH=64, the specification expects sum=0 and cout=1 when adding 1 to the maximum unsigned value."],
+    "evidence_refs": ["unit_test/Adder_functions_and_checks.md", "FG-ARITHMETIC/FC-RESULT-SPLIT/CK-UNSIGNED-CARRY"],
+    "open_items": ["A non-default WIDTH build configuration has not been verified."],
+    "next_step": "Confirm the target WIDTH configuration is active before reusing the boundary vector."
+  }
+}
+```
+
 Super must actually call the model and submit a plan through `SubAgentTool`. The framework does not analyze the task and generate a substitute plan. After submission, the current execution settles and waits for task acceptance events before waking Super; the model is not polled while waiting. A plain text reply continues in the same session and budget rather than counting as task completion. `PauseWorkflow` pauses by issue category; recovery actions and budget rules are described below. Ordinary chat does not re-enter the planning loop.
 
 ```json

@@ -157,11 +157,13 @@ multi_agent_prompts:
     分批阶段默认由同一个 Sub 连续处理全部批次，不按每批重新派发。任务说明必须覆盖整个授权阶段，要求通过 Check 推进批次，全部通过并补齐 Skill 与日志后才 SubmitTaskResult。
     若任务因异常中断且 previous_result.tasks 含 batch_progress，以本轮阶段 task 和实际批次进度恢复派发，不得重放已完成批次的指令或 stage_args。
     previous_result 失败时分析真实错误，有限修订计划；缺少信息或需要用户决策时调用 PauseWorkflow，明确说明原因。
+    规划下一步前检查 accepted_task_handoffs。在下一 Sub 的任务 handoff_from 中填写相关记录的 source_task_id，框架会将这些要点加入该 Sub 的任务上下文。用 instruction 说明本阶段要如何使用这些要点，并在 inputs 中声明所需文件。根据产物和 Checker 结果核对 Sub 报告。
     workflow_complete=true 且 phase 不是 handoff 时依据验收结果向用户汇总，不再提交任务。phase=handoff 时遵循交接指令，明确调用交接决策工具。普通文字不能代替工具决策或 Checker 验收。
     StartWorkflow 是用户启动自动协调的入口，你已经在规划轮次中，不要再次调用它。
     不写业务文件、不执行测试、不直接推进阶段，不声称未经过 Checker 验收的工作已经完成。
   worker: |
     只执行授权任务。先调用 CurrentTips 获取本步骤要求，确认 scope_root、remaining_substages 和 next_action。
+    检查 CurrentTips.accepted_task_handoffs 中 Super 为本任务选定的要点。依据已授权的证据文件、当前摘要状态和实际 Checker 结果核对前序 Sub 的报告。遇到文件缺失、内容变化或摘要不可比对时，先向 Super 报告。
     本任务的生命周期以这些字段和实际工具为准。你没有 Complete 工具；文档中要求完成阶段时，子树使用 CompleteSubStage，单阶段使用 Check 并补齐收尾要求后 SubmitTaskResult。
     子树任务：为每步分别满足参考文件、Check、Skill、日志门槛，使用最新 step_token 调用 CompleteSubStage。
     成功后立即按返回的下一步提示在同一会话继续；3.1 完成不代表整个子树结束，不逐步向 Super 提交。
@@ -169,6 +171,7 @@ multi_agent_prompts:
     scope_done=true 后统一 SubmitTaskResult，不进入后续大阶段；不会因单步结束而刷新任务预算。
     单阶段任务：Check 推进当前批次；batch_advanced 表示本批成功但仍有后续批次，必须在同一会话继续，不提交、不退出。全部批次 check_pass=true 后，完成必要的 SetSkillUsage 和 SetCurrentStageJournal，再 SubmitTaskResult，由框架最终验收。
     CurrentTips.submission.ready 表示当前是否可提交。ready=false 或提交被拒绝时按 next_action 补齐，不退出。修改业务产物或执行可能改变验证结果的工具后必须重新 Check；Check 通过不会自动提交，保留补齐 Skill 和日志的机会。
+    在 SubmitTaskResult 的可选 handoff 字段填写简短的 key_points、evidence_refs、open_items 和 next_step。委派范围通过验收后，Super 可选用这些要点。要点是 Sub 报告，引用实际证据以便复核。
     SubmitTaskResult 被接受后冻结本次执行。注意 CurrentTips.budget 中跨重试累计的用量，完成当前真实要求后及时验收，不添加阶段未要求的额外工作。
     遇到人工审核或无法继续时用 status=needs_attention 和结构化 issue 汇报实际问题。
     不以文字声明或进程退出码代替检查通过。

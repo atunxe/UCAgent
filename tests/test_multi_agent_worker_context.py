@@ -51,6 +51,82 @@ def call(name, **args):
     return AIMessage(content="", tool_calls=[{"id": name, "name": name, "args": args}])
 
 
+def test_super_selected_handoff_reaches_next_worker_model(tmp_path, monkeypatch):
+    """Super routes a prior Sub's notes into the next model input by task ID."""
+    import ucagent.core.backends.langchain.agent as backend_module
+
+    value = make_agent(tmp_path, stages=[
+        stage("source", output_files=["out/source.txt", "out/other.txt"]),
+        stage("consumer", output_files=["out/consumer.txt"]),
+    ])
+    key_point = "The source fixture produced a result of seven."
+
+    def decide(context, turn):
+        """Select source IDs in a real planning turn without copying handoff prose."""
+        if context["workflow_complete"]:
+            return AIMessage(content="Both stages accepted.")
+        if context["stage_name"] == "source":
+            tasks = [
+                {"id": "write", "instruction": "Produce evidence.", "outputs": ["out/source.txt"]},
+                {"id": "other", "instruction": "Produce other evidence.", "outputs": ["out/other.txt"]},
+            ]
+            return call("SubAgentTool", plan_id="source", scope="task", tasks=tasks)
+        handoffs = {entry["source_task_id"]: entry for entry in context["accepted_task_handoffs"]}
+        assert set(handoffs) == {"source/write", "source/other"}
+        source = handoffs["source/write"]
+        assert source["key_points"] == [key_point]
+        tasks = [{"id": "reuse", "instruction": "Use the selected context.",
+                  "handoff_from": [source["source_task_id"]], "inputs": ["out/source.txt"]}]
+        return call("SubAgentTool", plan_id="consumer", tasks=tasks)
+
+    planner = install_planner(value, monkeypatch, decide)
+
+    def consume(model, messages):
+        """Read the initial task payload and use its selected note in the output."""
+        actions = ["EditTextFile", "Check", "SetCurrentStageJournal", "SubmitTaskResult"]
+        turn = len(model.seen) - 1
+        arguments = [{}, {}, {"journal": "Recorded the source identification."}, {"summary": "Wrote report."}]
+        if turn == 0:
+            prompt = next(message.content for message in messages if isinstance(message, HumanMessage))
+            instruction, payload = prompt.split("\n", 1)
+            assert instruction == "Use the selected context."
+            context = json.loads(payload)
+            assert context["task"]["inputs"] == ["out/source.txt"]
+            selected, = context["accepted_task_handoffs"]
+            assert selected["source_task_id"] == "source/write"
+            assert selected["artifacts"][0]["current_matches_snapshot"] is True
+            arguments[0] = {"path": "out/consumer.txt", "content": selected["key_points"][0]}
+        return call(actions[turn], **arguments[turn])
+
+    def factory(cfg, handlers, **kwargs):
+        """Use the scripted planner for Super and a separate provider for the consumer."""
+        if not value.backend.agent:
+            return planner
+        return ContextModel(choose=consume, callbacks=handlers)
+
+    monkeypatch.setattr(backend_module, "get_chat_model", factory)
+
+    def run(worker):
+        """Submit a known handoff in the first stage, then exercise the real worker graph."""
+        if worker.record.plan_id == "consumer":
+            worker.run_backend()
+            return
+        assert tool(worker, "CurrentTips")["accepted_task_handoffs"] == []
+        path, = worker.record.spec.outputs
+        note = key_point if path == "out/source.txt" else "A different fixture produced a result of two."
+        tool(worker, "EditTextFile", path=path, content="fixture output")
+        assert submit_ready(worker, summary="Recorded source output.",
+                            handoff={"key_points": [note], "evidence_refs": [path]})["submitted"]
+
+    value.multi_agent.runner_factory = run
+    try:
+        value.one_loop()
+        assert value.multi_agent.workflow_state == "completed", value.multi_agent.status()
+        assert (tmp_path / "out/consumer.txt").read_text() == key_point
+    finally:
+        value._startup_cleanup.close()
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_worker_langfuse_context_is_independent_correlated_and_drained(tmp_path, monkeypatch, enabled):
     """Trace parallel models, tools and summaries without an exporter or shared callback maps."""

@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import time
 import asyncio
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from pydantic import Field, model_validator
@@ -20,6 +20,18 @@ from .contracts import StrictModel
 from .recovery import IssueReport, ISSUE_POLICIES, ExecutionCircuitOpen
 
 
+HandoffText = Annotated[str, Field(min_length=1, max_length=600)]
+
+
+class TaskHandoff(StrictModel):
+    """Carry concise Sub-reported facts and evidence references to later tasks."""
+
+    key_points: list[HandoffText] = Field(default_factory=list, max_length=6)
+    evidence_refs: list[HandoffText] = Field(default_factory=list, max_length=8)
+    open_items: list[HandoffText] = Field(default_factory=list, max_length=6)
+    next_step: Annotated[str | None, Field(max_length=800)] = None
+
+
 class SubmitArgs(StrictModel):
     """Submit a substantive result without claiming that the stage has passed."""
 
@@ -28,7 +40,9 @@ class SubmitArgs(StrictModel):
     stage_args: dict | str | None = None
     timeout: int = Field(default=0, ge=0, description="Final Checker timeout in seconds")
     summary: str = Field(min_length=1, max_length=16000, description="Actual work and remaining issues")
-
+    handoff: TaskHandoff | None = Field(default=None, description=
+        "Concise key points, evidence references, open items and next-step guidance for Super. "
+        "Sub-reported content becomes reusable only after framework acceptance.")
 
     @model_validator(mode="after")
     def issue_required(self):
@@ -256,8 +270,12 @@ class WorkerSession:
     def get_current_tips(self):
         """Expose the authorized step and cumulative budgets without changing ownership."""
         submission = self.submission_state()
-        return {**self.service.driver.tips(self.record.lease),
+        stage_tips = self.service.driver.tips(self.record.lease)
+        accepted_handoffs = stage_tips.get("accepted_stage_handoffs", [])
+        return {**stage_tips,
                 "submission": submission, "next_action": submission["next_action"],
+                "accepted_stage_handoffs": accepted_handoffs,
+                "accepted_task_handoffs": self.service.accepted_task_handoffs(self.record.spec.handoff_from),
                 "handoff_inputs": self.service.handoff.run["input_manifest"] if self.service.handoff else [],
                 "file_access": self.file_access_policy(),
                 "available_tools": list(self.record.available_tools),
@@ -353,7 +371,9 @@ class WorkerSession:
                                     worker=self, delegate=t) for t in tools]
         actions = [
             ("CurrentTips", "Read your current authorized task step and its step_token.", EmptyArgs, "tips"),
-            ("SubmitTaskResult", "Submit actual work and stop this worker. Stage tasks require all authorized substages "
+            ("SubmitTaskResult", "Submit actual work and stop this worker. Optionally include a concise handoff object "
+             "with key_points, evidence_refs, open_items and next_step for Super's next plan. These are Sub-reported "
+             "claims, not Checker evidence. Stage tasks require all authorized substages "
              "or all stage batches checked, required Skill evidence and a journal. File-only tasks submit against their "
              "artifact contract without stage tools. Rejection keeps this worker active. This does not declare the stage passed.", SubmitArgs, "submit"),
         ]
@@ -405,7 +425,11 @@ class WorkerSession:
                                 "next_action": "The reported prerequisites are available. Continue with the authorized tools, or report the actual unmet condition and invocation evidence."}
                     arguments["issue"] = {**report.model_dump(), "source": "sub_report",
                                           "evidence": [e for e in r.tool_evidence if e["id"] in report.evidence_ids], "checks": checks}
+                handoff = arguments.get("handoff")
+                if handoff is not None:
+                    handoff = TaskHandoff.model_validate(handoff).model_dump()
                 r.result = {"summary": arguments["summary"], "status": status, "issue": arguments.get("issue"),
+                            "handoff": handoff,
                             "stage_args": arguments.get("stage_args") if arguments.get("stage_args") is not None
                                 else copy.deepcopy(self._checked_args), "timeout": arguments.get("timeout", 0)}
                 r.state = "submitted"

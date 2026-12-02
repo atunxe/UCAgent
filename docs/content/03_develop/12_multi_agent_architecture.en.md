@@ -58,6 +58,8 @@ After a Sub returns its result, its execution thread still owns tool/backend cle
 
 Once all writers stop, `_accept_scope` recomputes artifact digests and calls `StageDriver.finish`. Ordinary roots run their existing final gates; a pure group closes the scope after its descendants finish without adding a fictional parent Checker. These branches represent different stage structures, not different standards of business correctness.
 
+`SubmitTaskResult.handoff` is stored with the task attempt. Super sees recent entries in `accepted_task_handoffs` only when the task is `verified`, its plan is `completed`, and scope validation returns `complete=true`. `SubAgentTool` validates `handoff_from` references. The next Sub's initial task message and `CurrentTips` carry the selected entries with their source task, stage, and artifact digest comparisons. The Sub authors the notes. Checker behavior and file access follow the workflow and task contracts.
+
 When Super ends, Global also validates receipt identity, workflow, attempt, stages, and artifacts. A zero exit code, a model's completion claim, or a receipt file alone is insufficient. Runtime records are not a manual recovery interface.
 
 ## Cancellation, Recovery, and Security

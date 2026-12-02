@@ -133,6 +133,20 @@ multi_agent:
 
 `Check` 不自动提交。`SubmitTaskResult` 成功只表示已提交、等待执行退出和验收，不表示阶段完成。框架在所有写入者停止后复核产物，再执行适用的根阶段门禁；纯分组节点不追加父 Checker。开发者状态机与所有权见 [多 Agent 开发架构](../03_develop/12_multi_agent_architecture.md)。
 
+Sub 可在 `SubmitTaskResult` 中提供可选的 `handoff` 对象，列出 `key_points`、`evidence_refs`、`open_items` 和 `next_step`。委派范围验收后，Super 在 `accepted_task_handoffs` 中看到这些要点。Super 可将相关记录的 `source_task_id` 填入下一任务的 `handoff_from`。框架会把选中的要点加入该 Sub 的初始任务消息和 `CurrentTips.accepted_task_handoffs`。Super 在 `instruction` 说明用途，在 `inputs` 声明需要读取的文件。要点来自前序 Sub 的报告，仍需对照 Checker 结果和产物核实。
+
+```json
+{
+  "summary": "完成当前功能检查并通过 Checker。",
+  "handoff": {
+    "key_points": ["规格要求默认 WIDTH=64 的最大无符号值加 1 时，sum=0 且 cout=1。"],
+    "evidence_refs": ["unit_test/Adder_functions_and_checks.md", "FG-ARITHMETIC/FC-RESULT-SPLIT/CK-UNSIGNED-CARRY"],
+    "open_items": ["尚未验证非默认 WIDTH 的构建配置。"],
+    "next_step": "后续测试先确认目标 WIDTH 配置实际生效，再复用对应边界向量。"
+  }
+}
+```
+
 Super 必须真实调用模型，通过 `SubAgentTool` 提交计划。框架不会自行分析生成替代计划。提交后收拢当前执行，等待任务验收事件再唤醒 Super；等待期间不轮询模型。普通文字回复会在同一会话与原预算内续跑，不能当作业务完成。`PauseWorkflow` 按问题类别暂停；恢复动作与预算规则见下文。普通聊天不会重新进入规划循环。
 
 ```json

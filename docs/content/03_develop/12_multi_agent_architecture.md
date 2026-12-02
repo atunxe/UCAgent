@@ -58,6 +58,8 @@ Sub 返回结果后，执行线程仍负责关闭工具与后端、检查受保�
 
 全部写入者停止后，`_accept_scope` 重新计算产物摘要，再调用 `StageDriver.finish`。普通根阶段执行原有最终门禁；纯分组根在授权后代均完成后收拢范围，不凭空增加父 Checker。两种分支对应不同阶段结构，而不是两套业务正确性标准。
 
+`SubmitTaskResult.handoff` 随本次任务尝试保存。只有任务为 `verified`、计划为 `completed` 且 scope 验收返回 `complete=true` 时，Super 才能通过 `accepted_task_handoffs` 看到最近的交接记录。`SubAgentTool` 校验 `handoff_from` 引用。后续 Sub 的初始任务消息和 `CurrentTips` 读取 Super 选定的记录，其中包含来源任务、来源阶段和产物摘要对比。交接要点来自 Sub 的报告，适用的 Checker 和文件权限仍由工作流和任务契约决定。
+
 Global 还要在 Super 结束时验证框架回执中的身份、工作流、attempt、阶段和产物。进程零退出码、模型“完成”回复或单独存在的回执均不充分。运行记录不是供用户手工补写的恢复接口。
 
 ## 取消、恢复与安全边界

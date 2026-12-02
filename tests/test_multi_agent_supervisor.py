@@ -1,5 +1,6 @@
 """Acceptance of real Super planning, event-driven continuation and dynamic parallel work."""
 
+import hashlib
 import json
 import threading
 
@@ -87,18 +88,35 @@ def test_failed_checker_feedback_returns_to_super_for_replanning(tmp_path, monke
     def decide(context, turn):
         """Revise the plan only after examining actual validation failure."""
         if context["workflow_complete"]:
+            assert any(item["source_plan_id"] == "attempt-2"
+                       for item in context["accepted_task_handoffs"])
             return AIMessage(content="Verified repair.")
         if turn == 2:
             previous = context["previous_result"]["plans"]["attempt-1"]
             assert previous["state"] == "failed" and not previous["validation"].get("complete")
+            failed_task = next(item for item in context["previous_result"]["tasks"]
+                               if item["task_id"] == "attempt-1/t")
+            assert failed_task["handoff_accepted"] is False
+            assert context["accepted_task_handoffs"] == []
             assert value.stage_manager.stage_index == 0
         return plan_message(context, f"attempt-{turn}", [{"id": "t", "instruction": "repair"}])
     planner = install_planner(value, monkeypatch, decide)
     def run(worker):
-        """The first result deliberately misses the required artifact; the second creates it."""
-        if worker.record.plan_id == "attempt-2":
-            tool(worker, "EditTextFile", path="out/result.md", content="verified evidence")
-        submit_ready(worker, summary="Reported work; Checker must decide")
+        """Let both workers submit, then invalidate the first file before final acceptance."""
+        tool(worker, "EditTextFile", path="out/result.md", content="verified evidence")
+        submitted = submit_ready(
+            worker,
+            summary="Reported work; Checker must decide",
+            handoff={
+                "key_points": [f"Sub report for {worker.record.plan_id}."],
+                "evidence_refs": ["out/result.md"],
+                "open_items": [],
+                "next_step": "Check the declared artifact before relying on this report.",
+            },
+        )
+        assert submitted["submitted"]
+        if worker.record.plan_id == "attempt-1":
+            (tmp_path / "out/result.md").unlink()
     value.multi_agent.runner_factory = run
     try:
         value.one_loop()
@@ -106,6 +124,100 @@ def test_failed_checker_feedback_returns_to_super_for_replanning(tmp_path, monke
         assert len(planner.contexts) == 3
         records = list(value.multi_agent.records.values())
         assert records[0].budget is records[1].budget
+    finally:
+        value._startup_cleanup.close()
+
+
+@pytest.mark.parametrize("mutate_previous", [False, True])
+def test_new_sub_receives_accepted_previous_stage_artifact_provenance(tmp_path, mutate_previous):
+    """Super and its next Sub see bounded accepted-output provenance without gaining file access."""
+    previous_path = "out/stage1_evidence.json"
+    next_path = "out/stage2_result.txt"
+    previous_content = json.dumps({"answer": 7, "source": "verified first stage"})
+    value = make_agent(tmp_path, stages=[
+        stage("first", output_files=[previous_path]),
+        stage("second", output_files=[next_path]),
+    ])
+    observed = {}
+
+    def run(worker):
+        if worker.stage_manager.stage_index == 0:
+            tool(worker, "EditTextFile", path=previous_path, content=previous_content)
+            submitted = submit_ready(
+                worker,
+                summary="The first-stage simulation produced answer 7.",
+                handoff={
+                    "key_points": ["The accepted simulation measured answer 7."],
+                    "evidence_refs": [previous_path],
+                    "open_items": ["Use the accepted snapshot for the next-stage calculation."],
+                    "next_step": "Read the declared evidence and confirm its snapshot before calculating.",
+                },
+            )
+            assert submitted["submitted"]
+            assert value.multi_agent.accepted_task_handoffs() == []
+            return
+
+        planned = value.multi_agent.planning_context()["stage"]["accepted_stage_handoffs"]
+        accepted_task_handoffs = value.multi_agent.planning_context()["accepted_task_handoffs"]
+        tips = tool(worker, "CurrentTips")
+        handoffs = tips["accepted_stage_handoffs"]
+        assert planned == handoffs
+        assert tips["accepted_task_handoffs"] == accepted_task_handoffs
+        task_handoff = next(item for item in accepted_task_handoffs
+                            if item["source_task_id"] == "first/producer")
+        assert task_handoff["scope_accepted"] and task_handoff["status"] == "accepted"
+        assert task_handoff["key_points"] == ["The accepted simulation measured answer 7."]
+        assert task_handoff["evidence_refs"] == [previous_path]
+        assert task_handoff["open_items"] == ["Use the accepted snapshot for the next-stage calculation."]
+        assert task_handoff["artifacts"] == [{
+            "path": previous_path,
+            "snapshot_sha256": hashlib.sha256(previous_content.encode()).hexdigest(),
+            "current_sha256": hashlib.sha256(
+                ("later-stage modification" if mutate_previous else previous_content).encode()).hexdigest(),
+            "current_status": "compared",
+            "current_matches_snapshot": not mutate_previous,
+        }]
+        source = next(item for item in handoffs if item["source_stage_name"] == "first")
+        artifact = next(item for item in source["artifacts"] if item["path"] == previous_path)
+        assert source["status"] == "accepted" and len(source["snapshot_commit"]) == 40
+        assert artifact["snapshot_sha256"] == hashlib.sha256(previous_content.encode()).hexdigest()
+        assert previous_path in worker.record.spec.inputs
+        observed["snapshot_matches_live"] = artifact["current_matches_snapshot"]
+        observed["previous_journal"] = source["journal_excerpt"]
+        if mutate_previous:
+            assert artifact["current_matches_snapshot"] is False
+            observed["trusted_input_read"] = False
+            result = "Detected that the live input differs from the accepted first-stage snapshot."
+        else:
+            assert artifact["current_matches_snapshot"] is True
+            read = tool(worker, "ReadTextFile", path=previous_path)
+            assert "verified first stage" in str(read)
+            observed["trusted_input_read"] = True
+            result = "Read the accepted first-stage evidence."
+        tool(worker, "EditTextFile", path=next_path, content=result)
+        submit_ready(worker, summary=result)
+
+    value.multi_agent.runner_factory = run
+    try:
+        value.multi_agent.submit({"plan_id": "first", "scope": "stage", "tasks": [{
+            "id": "producer", "instruction": "Run and record the first-stage simulation.",
+            "outputs": [previous_path]}]})
+        result = finish(value.multi_agent, "first")
+        assert result["plans"]["first"]["state"] == "completed", result
+        if mutate_previous:
+            (tmp_path / previous_path).write_text("later-stage modification", encoding="utf-8")
+        with pytest.raises(ValueError, match="Task handoff source is not accepted"):
+            value.multi_agent.submit({"plan_id": "unknown-source", "scope": "stage", "tasks": [{
+                "id": "consumer", "instruction": "Use prior evidence.",
+                "handoff_from": ["first/unknown"]}]})
+        value.multi_agent.submit({"plan_id": "second", "scope": "stage", "tasks": [{
+            "id": "consumer", "instruction": "Continue using prior accepted evidence and verify its provenance.",
+            "inputs": [previous_path], "outputs": [next_path], "handoff_from": ["first/producer"]}]})
+        result = finish(value.multi_agent, "second")
+        assert result["plans"]["second"]["state"] == "completed", json.dumps(result, indent=2, default=str)
+        assert observed["snapshot_matches_live"] is (not mutate_previous)
+        assert observed["trusted_input_read"] is (not mutate_previous)
+        assert observed["previous_journal"] == "The first-stage simulation produced answer 7."
     finally:
         value._startup_cleanup.close()
 

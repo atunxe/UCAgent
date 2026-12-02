@@ -2,6 +2,7 @@
 """Verification manager for UCAgent stage execution."""
 
 import copy
+import hashlib
 import json
 import os
 import time
@@ -898,15 +899,103 @@ class StageManager(object):
             excerpt = excerpt[:limit] + "...[truncated]"
         return excerpt
 
-    def get_current_tips(self):
+    def _accepted_stage_handoffs(self, stage_index, *, stage_limit=6,
+                                 artifact_limit=12, hash_limit=128 * 1024):
+        """Expose bounded provenance for completed-stage outputs without granting file access."""
+        first_index = max(0, stage_index - stage_limit)
+        handoffs = []
+        for index, stage in enumerate(self.stages[first_index:stage_index], first_index):
+            if not stage.is_completed():
+                continue
+            history = stage.history_query()
+            commit_meta = history.commit_meta if isinstance(history.commit_meta, dict) else {}
+            commit_hash = commit_meta.get("hash")
+            journal = stage.meta_get_journal() if callable(getattr(stage, "meta_get_journal", None)) else None
+            if isinstance(journal, str):
+                journal = journal.strip()
+                if len(journal) > 400:
+                    journal = journal[:400] + "...[truncated]"
+            else:
+                journal = ""
+
+            patterns = list(getattr(stage, "output_files", ()) or ())
+            matched_paths = []
+            for pattern in patterns:
+                matched_paths.extend(fc.find_files_by_pattern(
+                    self.workspace, pattern, ignore_warn=True))
+
+            artifacts = []
+            for relative in dict.fromkeys(matched_paths):
+                normalized = str(relative).replace("\\", "/")
+                if normalized.startswith("/") or ".." in normalized.split("/"):
+                    continue
+                target = os.path.abspath(os.path.join(self.workspace, normalized))
+                if os.path.commonpath((os.path.realpath(self.workspace), target)) != os.path.realpath(self.workspace):
+                    continue
+                if os.path.islink(target) or not os.path.isfile(target):
+                    continue
+
+                current_size = os.path.getsize(target)
+                artifact = {"path": normalized, "current_size_bytes": current_size,
+                            "current_sha256": None, "snapshot_git_blob": None,
+                            "snapshot_size_bytes": None, "snapshot_sha256": None,
+                            "current_matches_snapshot": None}
+                if current_size <= hash_limit:
+                    with open(target, "rb") as stream:
+                        current_bytes = stream.read(hash_limit + 1)
+                    if len(current_bytes) <= hash_limit:
+                        artifact["current_sha256"] = hashlib.sha256(current_bytes).hexdigest()
+
+                if commit_hash:
+                    try:
+                        from git import Repo
+                        repo = Repo(history.hist_sav_dir)
+                        source_root = str(history.hist_src_dir).strip("/").replace("\\", "/")
+                        source_prefix = f"{source_root.rstrip('/')}/" if source_root else ""
+                        git_path = normalized if not source_prefix or normalized.startswith(source_prefix) else source_prefix + normalized
+                        blob = repo.commit(commit_hash).tree / git_path
+                        repo.close()
+                        if blob.type == "blob":
+                            artifact["snapshot_git_blob"] = blob.hexsha
+                            artifact["snapshot_size_bytes"] = blob.size
+                            if blob.size <= hash_limit:
+                                snapshot_bytes = blob.data_stream.read(hash_limit + 1)
+                                if len(snapshot_bytes) <= hash_limit:
+                                    artifact["snapshot_sha256"] = hashlib.sha256(snapshot_bytes).hexdigest()
+                    except Exception:
+                        artifact["snapshot_status"] = "unavailable"
+
+                if artifact["current_sha256"] and artifact["snapshot_sha256"]:
+                    artifact["current_matches_snapshot"] = (
+                        artifact["current_sha256"] == artifact["snapshot_sha256"])
+                artifacts.append(artifact)
+                if len(artifacts) >= artifact_limit:
+                    break
+
+            handoffs.append({
+                "source_stage_index": index,
+                "source_stage_name": getattr(stage, "name", ""),
+                "status": "accepted",
+                "snapshot_commit": commit_hash,
+                "journal_excerpt": journal,
+                "declared_output_patterns": patterns[:artifact_limit],
+                "artifacts": artifacts,
+                "artifacts_truncated": len(matched_paths) > len(artifacts),
+            })
+        return handoffs
+
+    def get_current_tips(self, *, structured=False):
+        """Return current-stage guidance as structured data or model-facing text."""
         work = self._stage_work_view()
         if self.stage_index >= len(self.stages):
             if work is not None:
-                return ("Configured stages have reached delivery. The report is not hardware acceptance. "
-                        "Use StageWork(show), inspect the report and real artifacts, and continue any independent work. "
-                        "For prior work use GoToStage on a reached stage. A remaining human dependency is not a pass. "
-                        "Use StageWork(review) only after reviewing all remaining in-scope work.")
-            return "Your mission is completed. No more stages available. You can use `Exit` tool to exit the mission or `GoToStage` tool to go to a specific stage to review."
+                message = ("Configured stages have reached delivery. The report is not hardware acceptance. "
+                           "Use StageWork(show), inspect the report and real artifacts, and continue any independent work. "
+                           "For prior work use GoToStage on a reached stage. A remaining human dependency is not a pass. "
+                           "Use StageWork(review) only after reviewing all remaining in-scope work.")
+            else:
+                message = "Your mission is completed. No more stages available. You can use `Exit` tool to exit the mission or `GoToStage` tool to go to a specific stage to review."
+            return {"message": message} if structured else message
         cstage = self.stages[self.stage_index]
         tips = OrderedDict()
         tips["mission"] = self.mission.name
@@ -924,6 +1013,9 @@ class StageManager(object):
         previous_journal = self._previous_stage_journal(self.stage_index)
         if previous_journal:
             tips["previous_stage_journal"] = previous_journal
+        accepted_handoffs = self._accepted_stage_handoffs(self.stage_index)
+        if accepted_handoffs:
+            tips["accepted_stage_handoffs"] = accepted_handoffs
         if work is not None:
             tips["remaining_work"] = {key: len(work[key]) for key in ("ready", "human", "stalled")}
             tips["work_instruction"] = ("Use StageWork(show) and continue the first ready item. Keep missing inputs separate; "
@@ -987,8 +1079,11 @@ class StageManager(object):
             if current_tips:
                 random.shuffle(current_tips)
                 tips["tips"] = current_tips
-        tips = make_llm_tool_ret(tips)
-        return self.attach_todo_summary(tips)
+        if structured:
+            if self.force_todo and self.todo_panel:
+                tips["todo_summary"] = self.todo_panel._summary()
+            return tips
+        return self.attach_todo_summary(make_llm_tool_ret(tips))
 
     def detail(self):
         """

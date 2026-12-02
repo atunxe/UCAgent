@@ -106,6 +106,8 @@ class TaskSpec(StrictModel):
     instruction: str = Field(min_length=1, max_length=32000)
     role: str | None = None
     depends_on: list[str] = Field(default_factory=list)
+    handoff_from: list[str] = Field(default_factory=list, max_length=8, description=
+        "Exact source_task_id values from accepted_task_handoffs to include in this Sub's task context.")
     inputs: list[str] = Field(default_factory=list, description=
         "Exact existing input files; no globs or directories. Stage/auto/subtree scopes inherit workflow "
         "file permissions and may update writable inputs without listing them as outputs. In task scope, "
